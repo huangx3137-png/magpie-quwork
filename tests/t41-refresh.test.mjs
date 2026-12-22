@@ -36,6 +36,24 @@ function jwt(iat, exp) {
   return `${h}.${p}.sig`
 }
 
+/** 令牌总有效期（秒）= 720 小时，与平台口径一致。 */
+const TOKEN_TTL_SEC = 720 * 3600
+
+/**
+ * 造一组**相对当前时间**的 iat/exp。
+ *
+ * ⚠ 别把 iat/exp 写死成绝对时间戳：墙上时钟一旦走过 exp，令牌就真的过期了，
+ * `pastHalfLife` 此时返回 true 本来就是正确行为，案例反而测不到「半程前不续」。
+ * 签发时间放在 1 小时前，半程点就永远落在未来 359 小时处，与运行日期无关。
+ *
+ * @param {number} [nowSec] 现在（秒）；测试里传进去的时钟应与它一致
+ * @returns {{iat: number, exp: number}}
+ */
+function freshClaims(nowSec = Math.floor(Date.now() / 1000)) {
+  const iat = nowSec - 3600
+  return { iat, exp: iat + TOKEN_TTL_SEC }
+}
+
 // ── 1) 半程前：false ────────────────────────────────────────────────────
 test("T41-1) 剩 3601 秒 > 一半（3600）→ 不该续", () => {
   const iat = 1_700_000_000
@@ -68,16 +86,19 @@ test("T41-4) iat 不可信（total<=0）→ 回退固定窗口，不会每轮都
 
 // ── 5) JWT 解出来的 iat/exp 直接可用 ─────────────────────────────────────
 test("T41-5) readJwtClaims 解出 iat/exp；半程判据 + msUntilHalfLife 都对", () => {
-  const iat = 1_795_110_136
-  const exp = 1_797_702_136 // 720 小时
+  const now = Math.floor(Date.now() / 1000)
+  const { iat, exp } = freshClaims(now)
   const claims = readJwtClaims(jwt(iat, exp))
   assert.deepEqual(claims, { iat, exp })
 
-  // 真机口径：还没到一半 ⇒ 还需正数天
-  const now = Math.floor(Date.now() / 1000)
+  // 真机口径：还没到一半 ⇒ 还需正数天（半程点到 now 的距离，与运行日期无关）
   const left = msUntilHalfLife(claims.iat, claims.exp, now)
+  assert.equal(left, (iat + TOKEN_TTL_SEC / 2 - now) * 1000, "半程还剩 359 小时")
   assert.ok(left > 0, `还需 ${left} ms 到半程（应为正数天）`)
   assert.equal(pastHalfLife(claims.iat, claims.exp, now), false)
+
+  // 同一个 token 把时钟推到半程之后 1 秒：判据翻成 true（只由时间决定）
+  assert.equal(pastHalfLife(claims.iat, claims.exp, iat + TOKEN_TTL_SEC / 2 + 1), true)
 
   // 不是 JWT / 缺字段 → null（走兜底）
   assert.equal(readJwtClaims("plain-opaque-token"), null)
@@ -87,12 +108,11 @@ test("T41-5) readJwtClaims 解出 iat/exp；半程判据 + msUntilHalfLife 都�
 // ── 6) 端到端：半程前零请求，过半才发 1 次 ───────────────────────────────
 test("T41-6) 续期器：半程前零上游，过半才发 1 次", async (t) => {
   const dir = tempDir(t)
-  const iat = 1_795_110_136
-  const exp = 1_797_702_136
-  upsertAccount(dir, { llmToken: jwt(iat, exp), token: TOKEN, expire: 1 })
+  const nowSec = Math.floor(Date.now() / 1000)
+  const { iat, exp } = freshClaims(nowSec)
+  upsertAccount(dir, { llmToken: jwt(iat, exp), token: TOKEN, expire: exp })
 
   let calls = 0
-  const nowSec = Math.floor(Date.now() / 1000)
   const refresh = makeRefresher({
     configDir: dir,
     log: { warn() {} },
